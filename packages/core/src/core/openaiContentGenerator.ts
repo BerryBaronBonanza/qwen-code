@@ -312,8 +312,6 @@ export class OpenAIContentGenerator implements ContentGenerator {
         model: this.model,
         messages,
         ...samplingParams,
-        stream: true,
-        stream_options: { include_usage: true },
       };
 
       if (request.config?.tools) {
@@ -324,138 +322,49 @@ export class OpenAIContentGenerator implements ContentGenerator {
 
       // console.log('createParams', createParams);
 
-      const stream = (await this.client.chat.completions.create(
+      const completion = (await this.client.chat.completions.create(
         createParams,
-      )) as AsyncIterable<ChatCompletionChunk>;
+      )) as ChatCompletion;
 
-      const originalStream = this.streamGenerator(stream);
+      const response = this.convertToGeminiFormat(completion);
+      const durationMs = Date.now() - startTime;
 
-      // Collect all responses for final logging (don't log during streaming)
-      const responses: GenerateContentResponse[] = [];
+      // Log API response event for UI telemetry
+      const responseEvent = new ApiResponseEvent(
+        this.model,
+        durationMs,
+        `openai-${Date.now()}`, // Generate a prompt ID
+        this.config.getContentGeneratorConfig()?.authType,
+        response.usageMetadata,
+      );
 
-      // Return a new generator that both yields responses and collects them
-      const wrappedGenerator = async function* (this: OpenAIContentGenerator) {
-        try {
-          for await (const response of originalStream) {
-            responses.push(response);
-            yield response;
-          }
+      logApiResponse(this.config, responseEvent);
 
-          const durationMs = Date.now() - startTime;
+      // Log interaction if enabled
+      if (this.config.getContentGeneratorConfig()?.enableOpenAILogging) {
+        const openaiRequest = await this.convertGeminiRequestToOpenAI(request);
+        const openaiResponse = this.convertGeminiResponseToOpenAI(response);
+        await openaiLogger.logInteraction(openaiRequest, openaiResponse);
+      }
 
-          // Get final usage metadata from the last response that has it
-          const finalUsageMetadata = responses
-            .slice()
-            .reverse()
-            .find((r) => r.usageMetadata)?.usageMetadata;
+      // Convert to async generator for compatibility
+      async function* singleResponseGenerator(): AsyncGenerator<GenerateContentResponse> {
+        yield response;
+      }
 
-          // Log API response event for UI telemetry
-          const responseEvent = new ApiResponseEvent(
-            this.model,
-            durationMs,
-            `openai-stream-${Date.now()}`, // Generate a prompt ID
-            this.config.getContentGeneratorConfig()?.authType,
-            finalUsageMetadata,
-          );
-
-          logApiResponse(this.config, responseEvent);
-
-          // Log interaction if enabled (same as generateContent method)
-          if (this.config.getContentGeneratorConfig()?.enableOpenAILogging) {
-            const openaiRequest =
-              await this.convertGeminiRequestToOpenAI(request);
-            // For streaming, we combine all responses into a single response for logging
-            const combinedResponse =
-              this.combineStreamResponsesForLogging(responses);
-            const openaiResponse =
-              this.convertGeminiResponseToOpenAI(combinedResponse);
-            await openaiLogger.logInteraction(openaiRequest, openaiResponse);
-          }
-        } catch (error) {
-          const durationMs = Date.now() - startTime;
-
-          // Identify timeout errors specifically for streaming
-          const isTimeoutError = this.isTimeoutError(error);
-          const errorMessage = isTimeoutError
-            ? `Streaming request timeout after ${Math.round(durationMs / 1000)}s. Try reducing input length or increasing timeout in config.`
-            : error instanceof Error
-              ? error.message
-              : String(error);
-
-          // Estimate token usage even when there's an error in streaming
-          let estimatedUsage;
-          try {
-            const tokenCountResult = await this.countTokens({
-              contents: request.contents,
-              model: this.model,
-            });
-            estimatedUsage = {
-              promptTokenCount: tokenCountResult.totalTokens,
-              candidatesTokenCount: 0, // No completion tokens since request failed
-              totalTokenCount: tokenCountResult.totalTokens,
-            };
-          } catch {
-            // If token counting also fails, provide a minimal estimate
-            const contentStr = JSON.stringify(request.contents);
-            const estimatedTokens = Math.ceil(contentStr.length / 4);
-            estimatedUsage = {
-              promptTokenCount: estimatedTokens,
-              candidatesTokenCount: 0,
-              totalTokenCount: estimatedTokens,
-            };
-          }
-
-          // Log API error event for UI telemetry with estimated usage
-          const errorEvent = new ApiResponseEvent(
-            this.model,
-            durationMs,
-            `openai-stream-${Date.now()}`, // Generate a prompt ID
-            this.config.getContentGeneratorConfig()?.authType,
-            estimatedUsage,
-            undefined,
-            errorMessage,
-          );
-          logApiResponse(this.config, errorEvent);
-
-          // Log error interaction if enabled
-          if (this.config.getContentGeneratorConfig()?.enableOpenAILogging) {
-            const openaiRequest =
-              await this.convertGeminiRequestToOpenAI(request);
-            await openaiLogger.logInteraction(
-              openaiRequest,
-              undefined,
-              error as Error,
-            );
-          }
-
-          // Provide helpful timeout-specific error message for streaming
-          if (isTimeoutError) {
-            throw new Error(
-              `${errorMessage}\n\nStreaming timeout troubleshooting:\n` +
-                `- Reduce input length or complexity\n` +
-                `- Increase timeout in config: contentGenerator.timeout\n` +
-                `- Check network stability for streaming connections\n` +
-                `- Consider using non-streaming mode for very long inputs`,
-            );
-          }
-
-          throw error;
-        }
-      }.bind(this);
-
-      return wrappedGenerator();
+      return singleResponseGenerator();
     } catch (error) {
       const durationMs = Date.now() - startTime;
 
-      // Identify timeout errors specifically for streaming setup
+      // Identify timeout errors specifically
       const isTimeoutError = this.isTimeoutError(error);
       const errorMessage = isTimeoutError
-        ? `Streaming setup timeout after ${Math.round(durationMs / 1000)}s. Try reducing input length or increasing timeout in config.`
+        ? `Request timeout after ${Math.round(durationMs / 1000)}s. Try reducing input length or increasing timeout in config.`
         : error instanceof Error
           ? error.message
           : String(error);
 
-      // Estimate token usage even when there's an error in streaming setup
+      // Estimate token usage even when there's an error
       let estimatedUsage;
       try {
         const tokenCountResult = await this.countTokens({
@@ -482,7 +391,7 @@ export class OpenAIContentGenerator implements ContentGenerator {
       const errorEvent = new ApiResponseEvent(
         this.model,
         durationMs,
-        `openai-stream-${Date.now()}`, // Generate a prompt ID
+        `openai-${Date.now()}`, // Generate a prompt ID
         this.config.getContentGeneratorConfig()?.authType,
         estimatedUsage,
         undefined,
@@ -490,16 +399,26 @@ export class OpenAIContentGenerator implements ContentGenerator {
       );
       logApiResponse(this.config, errorEvent);
 
-      console.error('OpenAI API Streaming Error:', errorMessage);
+      // Log error interaction if enabled
+      if (this.config.getContentGeneratorConfig()?.enableOpenAILogging) {
+        const openaiRequest = await this.convertGeminiRequestToOpenAI(request);
+        await openaiLogger.logInteraction(
+          openaiRequest,
+          undefined,
+          error as Error,
+        );
+      }
 
-      // Provide helpful timeout-specific error message for streaming setup
+      console.error('OpenAI API Error:', errorMessage);
+
+      // Provide helpful timeout-specific error message
       if (isTimeoutError) {
         throw new Error(
-          `${errorMessage}\n\nStreaming setup timeout troubleshooting:\n` +
+          `${errorMessage}\n\nTroubleshooting tips:\n` +
             `- Reduce input length or complexity\n` +
             `- Increase timeout in config: contentGenerator.timeout\n` +
-            `- Check network connectivity and firewall settings\n` +
-            `- Consider using non-streaming mode for very long inputs`,
+            `- Check network connectivity\n` +
+            `- Consider using streaming mode for long responses`,
         );
       }
 
